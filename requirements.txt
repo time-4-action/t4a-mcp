@@ -33,7 +33,9 @@ sentence-transformers
 anthropic>=0.28.0
 
 # Database
-motor
+psycopg[binary,pool]>=3.2,<4
+# Only for scripts/copy_from_mongo.py; remove both when MongoDB is gone
+pymongo>=4.9,<5
 
 # Scheduling (cron-driven product reindex)
 apscheduler>=3.10,<4.0

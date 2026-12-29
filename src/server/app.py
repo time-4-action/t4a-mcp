@@ -1,6 +1,7 @@
 """MCP server that exposes product identification via vector similarity search."""
 
 import json
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -28,8 +29,11 @@ from app.routes.reindex import router as reindex_router
 from app.routes.sources import router as sources_router
 from app.routes.search_test import router as search_test_router
 from app.routes.agent_knowledge import router as agent_knowledge_router
+from app.db import postgres
 from app.vector.chroma import ensure_collection
 from app.search.reranker import get_reranker
+
+logger = logging.getLogger(__name__)
 
 
 class AuthMiddleware:
@@ -85,6 +89,11 @@ mcp_app = mcp.http_app(
 async def lifespan(app: FastAPI):
     # Ensure company_knowledge ChromaDB collection exists
     await ensure_collection()
+    # Create or update the Postgres schema. If the database is down, the first query after it is back does this.
+    try:
+        await postgres.ping()
+    except Exception as e:
+        logger.error("Postgres is not available, starting without it: %s", e)
     # Pre-load cross-encoder reranker model into memory
     get_reranker()
     # Start the cron-driven product reindex scheduler (no-op if unconfigured)
@@ -95,6 +104,7 @@ async def lifespan(app: FastAPI):
             yield
     finally:
         shutdown_scheduler()
+        await postgres.close()
 
 
 api = FastAPI(
@@ -150,14 +160,12 @@ async def health():
     except Exception as e:
         checks["chromadb"] = f"error: {e}"
 
-    # Check MongoDB
+    # Check Postgres
     try:
-        from app.db.mongo import get_sources_col
-        col = get_sources_col()
-        await col.database.command("ping")
-        checks["mongodb"] = "ok"
+        await postgres.ping()
+        checks["postgres"] = "ok"
     except Exception as e:
-        checks["mongodb"] = f"error: {e}"
+        checks["postgres"] = f"error: {e}"
 
     all_ok = all(v in ("ok", "not_loaded") for v in checks.values())
     return {

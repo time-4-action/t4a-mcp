@@ -14,7 +14,7 @@ This guide walks you through setting up the T4A MCP Server for local development
 | Anthropic API key | — | Claude Haiku chunk enrichment |
 | Auth0 tenant | — | JWT authentication ([setup guide](auth/setup-guide.md)) |
 | MetaKocka account | — | ERP API access |
-| MongoDB instance | — | Knowledge source tracking |
+| Postgres | 18 | Knowledge source tracking (Docker command below) |
 
 ---
 
@@ -57,6 +57,12 @@ docker run -d -p 8001:8000 \
   -e IS_PERSISTENT=TRUE \
   -e PERSIST_DIRECTORY=/chroma/chroma \
   chromadb/chroma:0.6.3
+```
+
+The knowledge base also needs Postgres (`DATABASE_URL=postgresql://postgres:dev@localhost:5432/postgres`):
+
+```bash
+docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=dev postgres:18-alpine
 ```
 
 ## 5. Run the Server

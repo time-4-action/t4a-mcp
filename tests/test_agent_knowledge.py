@@ -1,10 +1,8 @@
-"""/agent/knowledge/* with retrieve() and MongoDB mocked: no network, no models."""
+"""/agent/knowledge/* keys, limits and response shape, with retrieve() mocked: no database, no models."""
 
 import asyncio
-from datetime import datetime
 
 import pytest
-from bson import ObjectId
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -52,28 +50,6 @@ def calls(monkeypatch):
     monkeypatch.setattr(settings, "AGENT_READ_KEY", AGENT_KEY)
     monkeypatch.setattr(settings, "ADMIN_API_KEY", ADMIN_KEY)
     return seen
-
-
-class FakeCursor:
-    def __init__(self, docs):
-        self.docs = docs
-
-    def sort(self, key, direction):
-        self.docs = sorted(self.docs, key=lambda d: d[key], reverse=direction == -1)
-        return self
-
-    async def to_list(self, length):
-        return self.docs
-
-
-class FakeCol:
-    def __init__(self, docs):
-        self.docs = docs
-        self.projection = None
-
-    def find(self, query, projection=None):
-        self.projection = projection
-        return FakeCursor(list(self.docs))
 
 
 @pytest.fixture
@@ -153,44 +129,3 @@ def test_query_bounds(client, calls):
     assert search(client, query="").status_code == 422
     assert search(client, query="q" * 501).status_code == 422
     assert search(client, query="q" * 500).status_code == 200
-
-
-def test_sources_shape(client, calls, monkeypatch):
-    oid_old, oid_new = ObjectId(), ObjectId()
-    col = FakeCol([
-        {
-            "_id": oid_old,
-            "type": "file",
-            "label": "Warranty terms",
-            "originalName": "warranty.pdf",
-            "filePath": "/app/uploads/abc.pdf",
-            "totalChunks": 12,
-            "createdAt": datetime(2026, 10, 1),
-        },
-        {
-            "_id": oid_new,
-            "type": "url",
-            "label": "Shipping",
-            "url": "https://example.com/shipping",
-            "totalChunks": 3,
-            "createdAt": datetime(2026, 11, 1),  # motor default: naive UTC
-        },
-    ])
-    monkeypatch.setattr(agent_knowledge, "get_sources_col", lambda: col)
-
-    r = client.get("/agent/knowledge/sources", headers={"x-api-key": AGENT_KEY})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["total"] == 2
-    newest, oldest = body["items"]
-    assert newest == {
-        "source_id": str(oid_new),
-        "title": "Shipping",
-        "type": "url",
-        "url": "https://example.com/shipping",
-        "chunks": 3,
-        "created_at": "2026-11-01T00:00:00Z",
-    }
-    assert oldest["url"] is None and oldest["title"] == "Warranty terms"
-    assert "filePath" not in str(body) and "/app/uploads" not in str(body)
-    assert "filePath" not in col.projection

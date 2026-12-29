@@ -7,7 +7,8 @@
 # Traefik (/srv/edge) routes mcp.time-4-action.com to t4a-mcp, behind Cloudflare. MCP responses stream:
 # Traefik has no write timeout and its compress middleware skips text/event-stream. The `mcp-cors`
 # middleware answers browser preflight requests as nginx on t2 did (the app has no CORS of its own).
-# MongoDB is t4a's shared one (/srv/mongo): MONGO_URI in .env is mongodb://mcp:...@mongo:27017/t4a.
+# Postgres is t4a's shared one (/srv/postgres, network `db`): DATABASE_URL in .env, from new-app-db.sh.
+# The `mongo` network is only for scripts/copy_from_mongo.py and the way back; remove it when MongoDB is gone.
 # ChromaDB is only reachable by t4a-mcp (CHROMA_HOST=chromadb, CHROMA_PORT=8000).
 services:
   t4a-mcp:
@@ -37,6 +38,7 @@ services:
     networks:
       - default
       - edge
+      - db
       - mongo
     labels:
       - traefik.enable=true
@@ -81,6 +83,8 @@ services:
 
 networks:
   edge:
+    external: true
+  db:
     external: true
   mongo:
     external: true

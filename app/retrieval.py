@@ -1,10 +1,8 @@
-from bson import ObjectId
-
 from app.pipeline.embedder import embed_query
 from app.search.hybrid import hybrid_search
 from app.search.reranker import rerank
 from app.vector.chroma import get_points_by_ids
-from app.db.mongo import get_sources_col
+from app.db import sources
 import app.config as settings
 
 
@@ -49,9 +47,7 @@ async def retrieve(
     # 4. Rerank → top_k
     reranked = await rerank(query, candidates, top_k=top_k)
 
-    # 5. Parent chunk expansion — batch-fetch all needed source docs in one query
-    col = get_sources_col()
-
+    # 5. Parent chunk expansion — batch-fetch all needed sources in one query
     # Collect unique source_ids that have a parent_id
     source_ids_needed: set[str] = set()
     for cid, _ in reranked:
@@ -61,15 +57,10 @@ async def retrieve(
             if payload.get("parent_id") and payload.get("source_id"):
                 source_ids_needed.add(payload["source_id"])
 
-    source_docs: dict[str, dict] = {}
+    parent_maps: dict[str, dict] = {}
     if source_ids_needed:
         try:
-            cursor = col.find(
-                {"_id": {"$in": [ObjectId(sid) for sid in source_ids_needed]}},
-                {"parentChunkMap": 1},
-            )
-            async for doc in cursor:
-                source_docs[str(doc["_id"])] = doc
+            parent_maps = await sources.parent_chunk_maps(list(source_ids_needed))
         except Exception:
             pass  # Fall back to child chunk text below
 
@@ -85,9 +76,7 @@ async def retrieve(
 
         parent_text = payload.get("original_text", "")
         if parent_id and source_id:
-            source_doc = source_docs.get(source_id)
-            if source_doc and source_doc.get("parentChunkMap"):
-                parent_text = source_doc["parentChunkMap"].get(parent_id, parent_text)
+            parent_text = parent_maps.get(source_id, {}).get(parent_id, parent_text)
 
         results.append({
             "rank": rank,

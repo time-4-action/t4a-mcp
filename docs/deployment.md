@@ -49,7 +49,7 @@ run. **verify** then requests `/health` on the public URL
 (`https://mcp.time-4-action.com`, override with the `PRODUCTION_URL` repository
 variable) and requires its `version` field to equal the commit SHA.
 
-`/health` answers 200 even when ChromaDB or MongoDB is `degraded`, so a database
+`/health` answers 200 even when ChromaDB or Postgres is `degraded`, so a database
 outage never triggers a rollback.
 
 The deploy only swaps images. `.env` and `docker-compose.yml` on the server are
@@ -208,8 +208,8 @@ Where this document says `/data/stack/apps/time-4-action/mcp` or nginx, that was
   loopback port 8000 for the deploy's health check) and `.env`, `chroma_db/`, `uploads/`, `bm25_indexes/` (copied at the cutover; ChromaDB has
   `company_knowledge` 2,184 and `products` 850 items). Traefik (`/srv/edge`) routes `mcp.time-4-action.com`
   here, behind Cloudflare.
-- MongoDB is t4a's shared one (`/srv/mongo`): `MONGO_URI` is `mongodb://t4a-mcp:...@mongo:27017/t4a?authSource=t4a`
-  (this app's own user, `readWrite` on `t4a`). The container joins the external `mongo` network.
+- Postgres is t4a's shared one (`/srv/postgres`): database and role `t4a-mcp`, `DATABASE_URL` in `.env`. The container
+  joins the external `db` network. Until T4A-5 is live it is MongoDB (`/srv/mongo`, `MONGO_URI`, network `mongo`).
 - ChromaDB publishes no port any more; only `t4a-mcp` reaches it (`chromadb:8000`). The `mcp-cors` middleware
   answers browser preflight requests as nginx did.
 - The `production` environment overrides the organization's deploy secrets: `PROD_DEPLOY_HOST` (`77.42.42.60`),
@@ -221,3 +221,29 @@ Where this document says `/data/stack/apps/time-4-action/mcp` or nginx, that was
   `production.time-4-action.com`, overriding the `*` wildcard that still points at t2). About 4 minutes down.
   The t2 containers are stopped, not removed. To go back: delete the DNS record(s), the four settings above,
   copy the `t4a` database back, then `docker compose start` on t2 (for all four apps together).
+
+## Going live with Postgres (T4A-5)
+
+Replaces MongoDB for the knowledge base sources. ChromaDB, `uploads/` and `bm25_indexes/` stay as they are; the source
+ids, which the ChromaDB chunk ids start with, don't change. Nobody should add, delete or reindex sources between steps
+3 and 5.
+
+1. `ssh t4a sh /srv/postgres/new-app-db.sh t4a-mcp` prints a `DATABASE_URL`. Add it to `/srv/mcp/.env` and **keep
+   `MONGO_URI`**: the copy and the way back need it.
+2. Copy `deploy/docker-compose.t4a.yml` to `/srv/mcp/docker-compose.yml` (it adds the network `db`).
+3. Merge. The new version creates its schema and starts empty: until step 4, searches still work but return the
+   short chunk instead of its longer surrounding text, and the source list is empty.
+4. In `/srv/mcp`, right after the deploy (it takes seconds):
+   ```
+   docker compose exec t4a-mcp python -m scripts.copy_from_mongo --dry-run
+   docker compose exec t4a-mcp python -m scripts.copy_from_mongo
+   ```
+   Both must end with exit code 0 and equal counts. A document that does not fit stops the copy with its id and
+   field, and nothing is saved.
+5. Check: `/health` says `"postgres": "ok"`; `/admin/stats` and `/admin/sources` show the same numbers as before; a
+   search in `/admin-ui` returns long passages.
+
+Way back: `export APP_IMAGE=ghcr.io/time-4-action/t4a-mcp:<previous sha> && docker compose up -d t4a-mcp`. MongoDB was
+only read. Sources added after the go-live are only in Postgres, so add them again.
+
+Once it has settled: remove `MONGO_URI`, the `mongo` network, `scripts/copy_from_mongo.py` and `pymongo`.

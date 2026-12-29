@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.parser import parse_file, parse_url
 from app.pipeline.chunker import build_parent_child_chunks
 from app.pipeline.enricher import enrich_chunks_batch, generate_summary
@@ -16,10 +16,10 @@ async def ingest_source(
 ) -> dict:
     """
     Full pipeline: parse → chunk → enrich → embed → store.
-    Returns updated source fields to $set in MongoDB.
+    Returns the source fields to update.
     """
     await ensure_collection()
-    source_id = str(source_doc["_id"])
+    source_id = source_doc["_id"]
     label = source_doc.get("label", source_id)
 
     # 1. Parse
@@ -88,7 +88,7 @@ async def ingest_source(
         payloads=child_payloads + [summary_payload],
     )
 
-    # 9. Parent chunk map stored in MongoDB for context expansion during retrieval
+    # 9. Parent chunk map, stored with the source for context expansion during retrieval
     parent_map = {p.id: p.text for p in parents}
 
     return {
@@ -104,20 +104,11 @@ async def ingest_source(
 
 
 async def full_bm25_rebuild() -> int:
-    """Rebuild global BM25 from all indexed sources in MongoDB. Returns doc count."""
-    col = get_sources_col()
-    sources = await col.find(
-        {"status": "indexed", "childChunkIds": {"$exists": True}},
-        {"childChunkIds": 1}
-    ).to_list(None)
-
+    """Rebuild global BM25 from all indexed sources. Returns doc count."""
     all_ids = []
     all_texts = []
 
-    for source in sources:
-        ids = source.get("childChunkIds", [])
-        if not ids:
-            continue
+    for ids in await sources.indexed_chunk_ids():
         points = await get_points_by_ids(ids)
         for p in points:
             all_ids.append(p["payload"]["chunk_id"])
