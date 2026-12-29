@@ -3,6 +3,8 @@ fastmcp==2.14.4
 # fastmcp's pydocket 0.16 imports fakeredis.aioredis.FakeServer at startup,
 # which fakeredis 2.39 removed: the app exits with an ImportError.
 fakeredis<2.39
+# redis 8.2 no longer works with fakeredis 2.38: the task worker logs an error several times a second.
+redis<8.2
 fastapi
 uvicorn[standard]
 python-multipart
