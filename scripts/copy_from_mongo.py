@@ -114,8 +114,8 @@ def repr_text(value) -> str:
     return "".join(value) if isinstance(value, list) else str(value)
 
 
-async def copy(conn: AsyncConnection, rows: dict[str, dict]) -> tuple[list[str], list[str], list[str]]:
-    """Store the rows and read them back: (kept because newer, not equal, only in Postgres)."""
+async def copy(conn: AsyncConnection, rows: dict[str, dict]) -> tuple[int, list[str], list[str], list[str]]:
+    """Store the rows and read them back: (rows in Postgres, kept because newer, not equal, only in Postgres)."""
     kept = []
     for source_id, row in rows.items():
         cur = await conn.execute(UPSERT, list(row.values()))
@@ -129,7 +129,7 @@ async def copy(conn: AsyncConnection, rows: dict[str, dict]) -> tuple[list[str],
         if source_id not in kept
         and (source_id not in stored or any(stored[source_id][COLUMNS[f]] != plain(v) for f, v in row.items()))
     ]
-    return kept, different, sorted(set(stored) - set(rows))
+    return len(stored), kept, different, sorted(set(stored) - set(rows))
 
 
 async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool) -> int:
@@ -147,14 +147,14 @@ async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool) -
     for line in errors:
         print(f"ERROR: {line}")
 
-    kept, different, extra = [], [], []
+    in_postgres, kept, different, extra = 0, [], [], []
     if not errors:
         async with await AsyncConnection.connect(
             database_url, autocommit=True, row_factory=dict_row, options="-c timezone=UTC"
         ) as conn:
             async with conn.transaction() as tx:
                 await migrate(conn)
-                kept, different, extra = await copy(conn, rows)
+                in_postgres, kept, different, extra = await copy(conn, rows)
                 if dry_run or different:
                     tx.force_rollback = True
 
@@ -165,9 +165,9 @@ async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool) -
     for source_id in extra:
         print(f"ERROR: source {source_id}: only in Postgres")
 
-    in_postgres = 0 if errors else len(rows) + len(extra)
+    equal = 0 if errors else len(rows) - len(kept) - len(different)
     print(f"knowledge_sources: {len(docs)} in MongoDB, {in_postgres} in Postgres, "
-          f"{len(rows) - len(kept) - len(different) if not errors else 0} equal, {len(kept)} newer in Postgres")
+          f"{equal} equal, {len(kept)} newer in Postgres")
     print(f"knowledge_bm25_global: {bm25_count} in MongoDB, not copied: no code reads or writes it")
     if errors or different:
         print("FAILED: nothing was saved")
