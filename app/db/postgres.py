@@ -43,14 +43,25 @@ MIGRATIONS = [
     """,
 ]
 
+# Seconds. Postgres stops a statement by itself after STATEMENT_TIMEOUT; storing a source takes far less.
+# QUERY_TIMEOUT is the app's own limit, for a server that no longer answers at all.
+STATEMENT_TIMEOUT = 30
+QUERY_TIMEOUT = 40
+MIGRATION_TIMEOUT = 600
+CHECK_TIMEOUT = 3
+PING_TIMEOUT = 5
+
 _pool: AsyncConnectionPool | None = None
 _migrated = False
 _lock = asyncio.Lock()
+_late_pings: set[asyncio.Task] = set()  # still running after their timeout; ends with the limits above
 
 
 async def migrate(conn: AsyncConnection) -> None:
     """Apply pending migrations. Safe with several processes: an advisory lock serialises them."""
     async with conn.transaction():
+        # Longer than for queries: a migration may rewrite a table, or wait for the process that does.
+        await conn.execute(f"SET LOCAL statement_timeout = '{MIGRATION_TIMEOUT}s'")
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext('t4a-mcp-migrate'))")
         await conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
@@ -62,6 +73,11 @@ async def migrate(conn: AsyncConnection) -> None:
             if version not in done:
                 await conn.execute(statement)
                 await conn.execute("INSERT INTO schema_migrations (version) VALUES (%s)", [version])
+
+
+async def _check(conn: AsyncConnection) -> None:
+    async with asyncio.timeout(CHECK_TIMEOUT):
+        await AsyncConnectionPool.check_connection(conn)
 
 
 async def _ready_pool(timeout: float | None) -> AsyncConnectionPool:
@@ -79,8 +95,13 @@ async def _ready_pool(timeout: float | None) -> AsyncConnectionPool:
                 timeout=10,
                 # Give up quickly and let the next request try again, instead of backing off for minutes.
                 reconnect_timeout=10,
-                check=AsyncConnectionPool.check_connection,
-                kwargs={"autocommit": True, "row_factory": dict_row, "connect_timeout": 5, "options": "-c timezone=UTC"},
+                check=_check,
+                kwargs={
+                    "autocommit": True,
+                    "row_factory": dict_row,
+                    "connect_timeout": 5,
+                    "options": f"-c timezone=UTC -c statement_timeout={STATEMENT_TIMEOUT}s",
+                },
                 open=False,
             )
             await pool.open()
@@ -88,7 +109,7 @@ async def _ready_pool(timeout: float | None) -> AsyncConnectionPool:
         pool = _pool
     # Outside the lock, so requests don't queue behind each other while the database is down.
     if not _migrated:
-        async with pool.connection(timeout=timeout) as conn:
+        async with asyncio.timeout(MIGRATION_TIMEOUT), pool.connection(timeout=timeout) as conn:
             await migrate(conn)
         _migrated = True
     return pool
@@ -97,14 +118,34 @@ async def _ready_pool(timeout: float | None) -> AsyncConnectionPool:
 @asynccontextmanager
 async def connection(timeout: float | None = None):
     pool = await _ready_pool(timeout)
-    async with pool.connection(timeout=timeout) as conn:
-        yield conn
+    try:
+        async with asyncio.timeout(QUERY_TIMEOUT), pool.connection(timeout=timeout) as conn:
+            yield conn
+    except TimeoutError:
+        raise TimeoutError("Postgres did not answer in time") from None
+
+
+async def _ping() -> None:
+    async with connection(timeout=3) as conn:
+        await conn.execute("SELECT 1")
 
 
 async def ping() -> None:
-    # Short, so /health answers within the container health check's 10 seconds.
-    async with connection(timeout=3) as conn:
-        await conn.execute("SELECT 1")
+    """Raises after PING_TIMEOUT at the latest, so /health answers within the container health check's 10 seconds."""
+    task = asyncio.create_task(_ping())
+    # Not wait_for: that waits for the cancelled query to clean up, up to 10 seconds more on a frozen server.
+    done, _ = await asyncio.wait({task}, timeout=PING_TIMEOUT)
+    if not done:
+        _late_pings.add(task)
+        task.add_done_callback(_forget)
+        raise TimeoutError(f"Postgres did not answer within {PING_TIMEOUT} seconds")
+    task.result()
+
+
+def _forget(task: asyncio.Task) -> None:
+    _late_pings.discard(task)
+    if not task.cancelled():
+        task.exception()  # already reported as a timeout
 
 
 async def close() -> None:

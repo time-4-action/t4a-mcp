@@ -24,9 +24,9 @@ Production is deployed by CI on every push to `main`; see [CI/CD](#cicd).
 `.github/workflows/deploy.yml` (workflow `ci`) runs `check` → `deploy` → `verify`.
 
 **check** runs on every pull request and every push to `main`: `ruff` for syntax
-errors and undefined names (there is no test suite yet). On pull requests it also
-builds the Docker image (not pushed) and imports the knowledge-base, auth and
-scheduler modules inside it, so a broken `Dockerfile` or `requirements.txt` fails the pull
+errors and undefined names. On pull requests it also builds the Docker image (not
+pushed), imports the knowledge-base, auth and scheduler modules inside it and runs
+the test suite in it against real Postgres and MongoDB containers, so a broken `Dockerfile` or `requirements.txt` fails the pull
 request rather than the deploy. A newer push to a pull request cancels its running
 check; runs on `main` are queued, so pushes deploy strictly in order.
 
@@ -225,25 +225,57 @@ Where this document says `/data/stack/apps/time-4-action/mcp` or nginx, that was
 ## Going live with Postgres (T4A-5)
 
 Replaces MongoDB for the knowledge base sources. ChromaDB, `uploads/` and `bm25_indexes/` stay as they are; the source
-ids, which the ChromaDB chunk ids start with, don't change. Nobody should add, delete or reindex sources between steps
-3 and 5.
+ids, which the ChromaDB chunk ids start with, don't change.
 
-1. `ssh t4a sh /srv/postgres/new-app-db.sh t4a-mcp` prints a `DATABASE_URL`. Add it to `/srv/mcp/.env` and **keep
-   `MONGO_URI`**: the copy and the way back need it.
-2. Copy `deploy/docker-compose.t4a.yml` to `/srv/mcp/docker-compose.yml` (it adds the network `db`).
-3. Merge. The new version creates its schema and starts empty: until step 4, searches still work but return the
-   short chunk instead of its longer surrounding text, and the source list is empty.
-4. In `/srv/mcp`, right after the deploy (it takes seconds):
+The copy runs **before** the new version starts, so it never runs without its sources. From step 3 until step 6 is
+done, nobody adds, deletes or reindexes sources. Searching works the whole time, except for a few seconds in step 3.
+
+1. On the server, `sh /srv/postgres/new-app-db.sh t4a-mcp` prints a `DATABASE_URL`. Add it to `/srv/mcp/.env` and
+   **keep `MONGO_URI`**: the copy and the way back need it. For PgHero, add this to `databases:` in
+   `servers/t4a/pghero/pghero.yml` (t4a-infra), copy it to `/srv/pghero` and run `docker compose restart` there:
    ```
-   docker compose exec t4a-mcp python -m scripts.copy_from_mongo --dry-run
-   docker compose exec t4a-mcp python -m scripts.copy_from_mongo
+   t4a-mcp:
+     url: postgres://pghero:<%= ENV["PGHERO_DB_PASSWORD"] %>@postgres:5432/t4a-mcp
+     explain: false
    ```
-   Both must end with exit code 0 and equal counts. A document that does not fit stops the copy with its id and
-   field, and nothing is saved.
-5. Check: `/health` says `"postgres": "ok"`; `/admin/stats` and `/admin/sources` show the same numbers as before; a
-   search in `/admin-ui` returns long passages.
+   Then copy `deploy/docker-compose.t4a.yml` to `/srv/mcp/docker-compose.yml` (it adds the network `db`). The running
+   container doesn't change.
+2. Put the new image on the server. CI only publishes it in the same job that deploys it, so build it from the pull
+   request's last commit on another machine:
+   ```
+   docker build --platform linux/amd64 -t t4a-mcp:T4A-5 .
+   docker save t4a-mcp:T4A-5 | gzip | ssh t4a 'gunzip | docker load'
+   ```
+3. In `/srv/mcp`, keep a copy of the search data. ChromaDB is stopped for it, so its files are consistent:
+   ```
+   docker compose stop chromadb
+   mkdir before-T4A-5 && cp -a chroma_db bm25_indexes before-T4A-5/
+   docker compose start chromadb
+   ```
+   Note the numbers in `/admin/stats`.
+4. In `/srv/mcp`, copy the sources with the new image while the old version keeps running. `traefik.enable=false`
+   matters: without it Traefik would send visitors to this temporary container too.
+   ```
+   export APP_IMAGE=t4a-mcp:T4A-5
+   docker compose run --rm --no-deps --label traefik.enable=false t4a-mcp python -m scripts.copy_from_mongo --dry-run
+   docker compose run --rm --no-deps --label traefik.enable=false t4a-mcp python -m scripts.copy_from_mongo
+   unset APP_IMAGE
+   ```
+   Both must exit with 0 and equal counts. Otherwise stop here: the old version still runs on MongoDB.
+5. Merge. CI deploys as usual.
+6. Check: `/health` says `"postgres": "ok"`, `/admin/stats` shows the numbers from step 3, and a search in `/admin-ui`
+   returns long passages. If someone did change a source after step 4, run the copy once more, now with
+   `docker compose exec t4a-mcp python -m scripts.copy_from_mongo`.
 
-Way back: `export APP_IMAGE=ghcr.io/time-4-action/t4a-mcp:<previous sha> && docker compose up -d t4a-mcp`. MongoDB was
-only read. Sources added after the go-live are only in Postgres, so add them again.
+**Way back.** MongoDB was only read, so it still has the sources as they were in step 4.
 
-Once it has settled: remove `MONGO_URI`, the `mongo` network, `scripts/copy_from_mongo.py` and `pymongo`.
+1. In the new version, delete the sources that were added since (`DELETE /admin/source/<id>` or `/admin-ui`).
+   Otherwise their chunks stay in ChromaDB and keep turning up in searches, and the old version can't remove them.
+2. In `/srv/mcp`: `export APP_IMAGE=ghcr.io/time-4-action/t4a-mcp:<previous sha> && docker compose up -d t4a-mcp`.
+3. If existing sources were deleted or reindexed since, their chunks no longer match MongoDB. Run
+   `docker compose stop`, put `chroma_db` and `bm25_indexes` from `before-T4A-5/` back, and `docker compose up -d` with
+   the same `APP_IMAGE`. This also returns the product index to that day; `POST /admin/reindex-products` updates it.
+4. Add the sources from 1 again.
+
+Once it has settled: remove `before-T4A-5/`, the image `t4a-mcp:T4A-5`, `MONGO_URI`, the `mongo` network,
+`scripts/copy_from_mongo.py` and `pymongo`.

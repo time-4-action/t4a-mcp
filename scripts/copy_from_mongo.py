@@ -10,7 +10,8 @@ check, then rolls back, and so does a run that finds a document it can't store.
 Safe to run again: a source is overwritten only if Postgres has no newer version of it. Don't run it once
 people work in the new version, though: it would bring back sources they deleted there.
 
-Exit code: 0 when every document is in Postgres and equal, 1 otherwise.
+Exit code: 0 when every document is in Postgres and equal, 1 otherwise. No documents at all is a failure too (wrong
+database name?), unless --allow-empty is given.
 Delete this file, and pymongo from requirements.txt, when MongoDB is gone.
 """
 
@@ -132,12 +133,17 @@ async def copy(conn: AsyncConnection, rows: dict[str, dict]) -> tuple[int, list[
     return len(stored), kept, different, sorted(set(stored) - set(rows))
 
 
-async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool) -> int:
+async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool, allow_empty: bool = False) -> int:
     with MongoClient(mongo_uri, tz_aware=True, tzinfo=timezone.utc) as mongo:
         db = mongo[mongo_db]
         docs = list(db["knowledge_sources"].find())
         bm25_count = db["knowledge_bm25_global"].count_documents({})
         indexes = [name for name in db["knowledge_sources"].index_information() if name != "_id_"] if docs else []
+
+    if not docs and not allow_empty:
+        print(f"FAILED: knowledge_sources in the MongoDB database {mongo_db} is empty or missing. Check MONGO_URI and "
+              "MONGO_DB_NAME; if it really is empty, use --allow-empty")
+        return 1
 
     rows, notes, errors = convert_all(docs)
     if indexes:
@@ -182,12 +188,14 @@ async def run(mongo_uri: str, mongo_db: str, database_url: str, dry_run: bool) -
 def main() -> int:
     parser = argparse.ArgumentParser(description="Copy the knowledge base sources from MongoDB to Postgres.")
     parser.add_argument("--dry-run", action="store_true", help="do everything, then roll back")
+    parser.add_argument("--allow-empty", action="store_true", help="accept a MongoDB collection without documents")
     args = parser.parse_args()
     mongo_uri = os.getenv("MONGO_URI")
     if not mongo_uri or not settings.DATABASE_URL:
         print("Set MONGO_URI and DATABASE_URL")
         return 1
-    return asyncio.run(run(mongo_uri, os.getenv("MONGO_DB_NAME", "t4a"), settings.DATABASE_URL, args.dry_run))
+    mongo_db = os.getenv("MONGO_DB_NAME", "t4a")
+    return asyncio.run(run(mongo_uri, mongo_db, settings.DATABASE_URL, args.dry_run, args.allow_empty))
 
 
 if __name__ == "__main__":

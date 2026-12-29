@@ -215,6 +215,27 @@ def test_reindex_all(client, pages, insert):
     assert back["status"] == "indexed" and back["errorMessage"]
 
 
+def test_reindex_all_refuses_when_the_sources_are_missing(client, pages, collection):
+    from app.search import bm25
+
+    def reindex():
+        r = client.post("/admin/reindex-company-data", headers=ADMIN)
+        return r.status_code, r.json()
+
+    status, body = reindex()  # a new, empty knowledge base is fine
+    assert (status, body["total"], body["bm25DocumentCount"]) == (200, 0, 0)
+
+    bm25.rebuild_global_index(["a_p0_c0"], ["some text"])
+    status, body = reindex()
+    assert status == 409 and "No sources" in body["detail"]
+    assert bm25.get_global_index().corpus_ids == ["a_p0_c0"]
+
+    bm25._global_index = bm25.BM25Index()
+    collection.add(ids=["a_p0_c0"], embeddings=[fake_vector("a")], documents=["some text"])
+    assert reindex()[0] == 409
+    assert collection.count() == 1
+
+
 def test_stats(client, insert, collection):
     assert client.get("/admin/stats", headers=ADMIN).json() == {
         "sources": {"total": 0, "byType": {}, "byStatus": {}},

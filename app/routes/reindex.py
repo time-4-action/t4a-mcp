@@ -2,11 +2,13 @@ import asyncio
 import time
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.auth import require_api_key
 from app.db import sources
 from app.pipeline.ingester import ingest_source, full_bm25_rebuild
+from app.search.bm25 import get_global_index
+from app.vector.chroma import get_collection
 
 router = APIRouter()
 
@@ -15,6 +17,10 @@ router = APIRouter()
 async def reindex_all(_: str = Depends(require_api_key)):
     t0 = time.time()
     docs = await sources.find_by_types(["file", "url", "sitemap_child"])
+
+    # Going on would empty the search index. Most likely the sources are missing from the database.
+    if not docs and (get_global_index().corpus_ids or await asyncio.to_thread(lambda: get_collection().count())):
+        raise HTTPException(409, "No sources in the database, but the search index still has chunks. Nothing was changed.")
 
     stats = {"total": len(docs), "reindexed": 0, "unchanged": 0, "failed": 0}
 

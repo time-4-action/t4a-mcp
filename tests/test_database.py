@@ -1,7 +1,10 @@
 """The Postgres layer itself: boot, outages, ids and what gets stored."""
 
 import asyncio
+import socket
 import sys
+import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -119,6 +122,118 @@ def test_health_without_a_database_is_degraded_but_200(server, monkeypatch, url)
     assert r.json()["status"] == "degraded"
     assert r.json()["postgres"].startswith("error: ")
     assert "hidden-password" not in r.text
+
+
+class Proxy:
+    """Forwards to Postgres until frozen; then connections stay open but nothing answers."""
+
+    def __init__(self, url):
+        info = psycopg.conninfo.conninfo_to_dict(url)
+        self.target = (info["host"], int(info.get("port", 5432)))
+        self.running = threading.Event()
+        self.running.set()
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.url = psycopg.conninfo.make_conninfo(url, host="127.0.0.1", port=self.server.getsockname()[1])
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self.server.accept()
+            except OSError:
+                return
+            upstream = socket.create_connection(self.target)
+            for a, b in ((client, upstream), (upstream, client)):
+                threading.Thread(target=self._forward, args=(a, b), daemon=True).start()
+
+    def _forward(self, a, b):
+        try:
+            while data := a.recv(65536):
+                self.running.wait()
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+
+@pytest.fixture
+def proxy(fresh, monkeypatch):
+    p = Proxy(fresh)
+    monkeypatch.setattr(settings, "DATABASE_URL", p.url)
+    yield p
+    p.running.set()
+    p.server.close()
+
+
+def test_health_answers_in_time_when_postgres_freezes(server, proxy):
+    async def go():
+        import httpx
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(server.api), base_url="http://test") as client:
+            assert (await client.get("/health")).json()["postgres"] == "ok"
+            proxy.running.clear()
+            start = time.monotonic()
+            frozen = await client.get("/health")
+            took = time.monotonic() - start
+            proxy.running.set()
+            for _ in range(60):  # comes back by itself
+                if (await client.get("/health")).json()["postgres"] == "ok":
+                    return frozen, took
+                await asyncio.sleep(0.5)
+            pytest.fail("did not recover")
+
+    frozen, took = run(go())
+    assert frozen.status_code == 200
+    assert (frozen.json()["status"], frozen.json()["postgres"][:6]) == ("degraded", "error:")
+    assert took < 9
+
+
+def test_a_query_gives_up_when_postgres_freezes(proxy, monkeypatch):
+    monkeypatch.setattr(postgres, "QUERY_TIMEOUT", 1)
+
+    async def go():
+        async with postgres.connection() as conn:
+            proxy.running.clear()
+            try:
+                await conn.execute("SELECT 1")
+            finally:
+                proxy.running.set()
+
+    async def limited():
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="did not answer in time"):
+            await go()
+        assert time.monotonic() - start < 15
+        assert await sources.find_newest_first() == []  # the next request gets a working connection
+
+    run(limited())
+
+
+def test_postgres_stops_long_statements_but_not_migrations(fresh, monkeypatch):
+    monkeypatch.setattr(postgres, "STATEMENT_TIMEOUT", 1)
+    monkeypatch.setattr(postgres, "MIGRATIONS", [*postgres.MIGRATIONS, "SELECT pg_sleep(1.5)"])
+
+    async def go():
+        await postgres.ping()
+        async with postgres.connection() as conn:
+            with pytest.raises(psycopg.errors.QueryCanceled):
+                await conn.execute("SELECT pg_sleep(5)")
+
+    run(go())
+
+
+def test_storing_a_very_large_source_is_far_within_the_limit(fresh):
+    i = sources.new_id()
+    texts = {f"{i}_p{n}": f"{n} besedilo " * 80 for n in range(20_000)}  # about 20 MB of text
+
+    async def go():
+        await sources.insert({"_id": i})
+        start = time.monotonic()
+        await sources.update(i, {"parentChunkMap": texts, "childChunkIds": [f"{k}_c0" for k in texts]})
+        return time.monotonic() - start, await sources.parent_chunk_maps([i])
+
+    took, maps = run(go())
+    assert maps[i] == texts
+    assert took < postgres.STATEMENT_TIMEOUT
 
 
 def test_recovers_after_connections_are_cut(fresh):

@@ -49,8 +49,8 @@ def pg(database_url):
 
 @pytest.fixture
 def copy(mongo, pg, database_url, capsys):
-    def _copy(dry_run=False):
-        code = asyncio.run(run(os.environ["TEST_MONGO_URI"], MONGO_DB, database_url, dry_run))
+    def _copy(dry_run=False, **options):
+        code = asyncio.run(run(os.environ["TEST_MONGO_URI"], MONGO_DB, database_url, dry_run, **options))
         return code, capsys.readouterr().out
 
     return _copy
@@ -111,6 +111,17 @@ def test_row_only_in_postgres_is_a_mismatch(mongo, pg, copy):
     mongo.knowledge_sources.delete_one({"_id": B})
     code, out = copy()
     assert code == 1 and f"source {B}: only in Postgres" in out and "1 in MongoDB, 2 in Postgres" in out
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_no_documents_is_a_failure_unless_allowed(mongo, pg, copy, dry_run):
+    code, out = copy(dry_run)  # the collection does not exist
+    assert code == 1 and "FAILED" in out and MONGO_DB in out
+    mongo.create_collection("knowledge_sources")
+    assert copy(dry_run)[0] == 1
+    assert pg.execute("SELECT to_regclass('knowledge_sources') AS t").fetchone() == {"t": None}
+    code, out = copy(dry_run, allow_empty=True)
+    assert code == 0 and "0 in MongoDB, 0 in Postgres" in out
 
 
 def test_odd_documents_are_copied_and_reported(mongo, pg, copy):
