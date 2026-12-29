@@ -1,10 +1,9 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.vector.chroma import delete_points, get_collection
 from app.pipeline.ingester import ingest_source, full_bm25_rebuild
 
@@ -12,9 +11,9 @@ router = APIRouter()
 
 
 def _format_source(doc: dict) -> dict:
-    """Serialize a MongoDB source document for API response."""
+    """Serialize a source for API response."""
     return {
-        "id": str(doc["_id"]),
+        "id": doc["_id"],
         "type": doc.get("type"),
         "label": doc.get("label"),
         "status": doc.get("status"),
@@ -29,7 +28,7 @@ def _format_source(doc: dict) -> dict:
         "updatedAt": doc.get("updatedAt"),
         "isSitemapRoot": doc.get("isSitemapRoot", False),
         "sitemapChildCount": doc.get("sitemapChildCount"),
-        "parentSitemapId": str(doc["parentSitemapId"]) if doc.get("parentSitemapId") else None,
+        "parentSitemapId": doc.get("parentSitemapId"),
     }
 
 
@@ -41,15 +40,7 @@ async def list_sources(
     limit: int = 50,
     _: str = Depends(require_api_key),
 ):
-    col = get_sources_col()
-    query = {}
-    if type:
-        query["type"] = type
-    if status:
-        query["status"] = status
-
-    total = await col.count_documents(query)
-    docs = await col.find(query).skip((page - 1) * limit).limit(limit).to_list(None)
+    total, docs = await sources.find_page(type, status, page, limit)
 
     return {
         "total": total,
@@ -61,9 +52,8 @@ async def list_sources(
 
 @router.get("/admin/source/{source_id}")
 async def get_source(source_id: str, _: str = Depends(require_api_key)):
-    col = get_sources_col()
     try:
-        doc = await col.find_one({"_id": ObjectId(source_id)})
+        doc = await sources.get(source_id)
     except Exception:
         raise HTTPException(400, "Invalid source ID")
     if not doc:
@@ -73,9 +63,8 @@ async def get_source(source_id: str, _: str = Depends(require_api_key)):
 
 @router.delete("/admin/source/{source_id}")
 async def delete_source(source_id: str, _: str = Depends(require_api_key)):
-    col = get_sources_col()
     try:
-        doc = await col.find_one({"_id": ObjectId(source_id)})
+        doc = await sources.get(source_id)
     except Exception:
         raise HTTPException(400, "Invalid source ID")
     if not doc:
@@ -87,7 +76,7 @@ async def delete_source(source_id: str, _: str = Depends(require_api_key)):
         + ([doc["summaryChunkId"]] if doc.get("summaryChunkId") else [])
     )
     await delete_points(all_ids)
-    await col.delete_one({"_id": doc["_id"]})
+    await sources.delete(doc["_id"])
     await full_bm25_rebuild()
 
     return {"deleted": True, "chunksRemoved": len(all_ids)}
@@ -95,9 +84,8 @@ async def delete_source(source_id: str, _: str = Depends(require_api_key)):
 
 @router.post("/admin/source/{source_id}/reindex")
 async def reindex_single(source_id: str, _: str = Depends(require_api_key)):
-    col = get_sources_col()
     try:
-        doc = await col.find_one({"_id": ObjectId(source_id)})
+        doc = await sources.get(source_id)
     except Exception:
         raise HTTPException(400, "Invalid source ID")
     if not doc:
@@ -105,7 +93,7 @@ async def reindex_single(source_id: str, _: str = Depends(require_api_key)):
 
     updates = await ingest_source(source_doc=doc, force=True)
     updates["updatedAt"] = datetime.now(timezone.utc)
-    await col.update_one({"_id": doc["_id"]}, {"$set": updates})
+    await sources.update(doc["_id"], updates)
     await full_bm25_rebuild()
 
     return {"sourceId": source_id, **{k: v for k, v in updates.items() if k != "parentChunkMap"}}
@@ -113,36 +101,7 @@ async def reindex_single(source_id: str, _: str = Depends(require_api_key)):
 
 @router.get("/admin/stats")
 async def get_stats(_: str = Depends(require_api_key)):
-    col = get_sources_col()
-
-    # Aggregate counts by type and status
-    by_type_cursor = col.aggregate([
-        {"$group": {"_id": "$type", "count": {"$sum": 1}}}
-    ])
-    by_type = {doc["_id"]: doc["count"] async for doc in by_type_cursor if doc["_id"]}
-
-    by_status_cursor = col.aggregate([
-        {"$group": {"_id": "$status", "count": {"$sum": 1}}}
-    ])
-    by_status = {doc["_id"]: doc["count"] async for doc in by_status_cursor if doc["_id"]}
-
-    total = await col.count_documents({})
-
-    # Count total child chunks
-    pipeline = [
-        {"$match": {"status": "indexed"}},
-        {"$project": {"chunkCount": {"$size": {"$ifNull": ["$childChunkIds", []]}}}},
-        {"$group": {"_id": None, "total": {"$sum": "$chunkCount"}}},
-    ]
-    agg = await col.aggregate(pipeline).to_list(1)
-    total_child_chunks = agg[0]["total"] if agg else 0
-
-    # Last reindex time
-    last_doc = await col.find_one(
-        {"lastIndexed": {"$exists": True}},
-        sort=[("lastIndexed", -1)],
-    )
-    last_reindex = last_doc["lastIndexed"] if last_doc else None
+    stats = await sources.stats()
 
     # ChromaDB chunk count
     try:
@@ -152,13 +111,13 @@ async def get_stats(_: str = Depends(require_api_key)):
 
     return {
         "sources": {
-            "total": total,
-            "byType": by_type,
-            "byStatus": by_status,
+            "total": stats["total"],
+            "byType": stats["byType"],
+            "byStatus": stats["byStatus"],
         },
         "chunks": {
-            "totalChildChunks": total_child_chunks,
+            "totalChildChunks": stats["totalChildChunks"],
             "chromaDbCount": chroma_count,
         },
-        "lastReindex": last_reindex,
+        "lastReindex": stats["lastIndexed"],
     }

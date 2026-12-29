@@ -29,9 +29,9 @@ uvicorn src.server.app:api --host 0.0.0.0 --port 8000 --reload
 docker compose up -d
 ```
 
-Production deploys automatically: every push to `main` runs `.github/workflows/deploy.yml` (lint → build image to `ghcr.io/time-4-action/t4a-mcp:<sha>` → SSH deploy with health check and automatic rollback → public `/health` version check). Pull requests get the lint plus an image build and import smoke test. Details in `docs/deployment.md`.
+Production deploys automatically: every push to `main` runs `.github/workflows/deploy.yml` (lint → build image to `ghcr.io/time-4-action/t4a-mcp:<sha>` → SSH deploy with health check and automatic rollback → public `/health` version check). Pull requests get the lint plus an image build, an import smoke test and the tests. Details in `docs/deployment.md`.
 
-Key endpoints: `/` (info), `/health`, `/mcp` (SSE, requires Auth0 JWT), `/admin/*` (requires `x-api-key` = `ADMIN_API_KEY`), `/agent/knowledge/*` (read-only, `x-api-key` = `AGENT_READ_KEY`), `/admin-ui` (browser UI). Tests: `pip install -r requirements-dev.txt && pytest` (mocked, no services needed).
+Key endpoints: `/` (info), `/health`, `/mcp` (SSE, requires Auth0 JWT), `/admin/*` (requires `x-api-key` = `ADMIN_API_KEY`), `/agent/knowledge/*` (read-only, `x-api-key` = `AGENT_READ_KEY`), `/admin-ui` (browser UI). Tests need a throwaway Postgres 18 and MongoDB (the latter only for the copy script); see "Tests" in `README.md`. OpenAI, Anthropic and the reranker are faked, and any connection to another machine fails the test.
 
 ## Architecture
 
@@ -48,16 +48,16 @@ Two parallel subsystems share a single FastAPI app (`src/server/app.py:api`):
 
 ### 2. Company Knowledge Base (`app/`)
 
-- **Ingestion pipeline** (`app/pipeline/`): `parse_file`/`parse_url` → `build_parent_child_chunks` (parent ~800 tokens, child ~200 tokens) → Claude Haiku enrichment → OpenAI `text-embedding-3-large` → ChromaDB + BM25 index + MongoDB metadata.
-- **Retrieval** (`app/retrieval.py:retrieve()`): embed query → hybrid search (dense ChromaDB + BM25, RRF fusion, top-30) → cross-encoder reranking (MiniLM, top-5) → parent chunk expansion from MongoDB.
-- **Storage**: ChromaDB holds vectors for both products (`products` collection) and knowledge (`company_knowledge` collection). MongoDB tracks source metadata, content hashes, and the parent chunk map used for context expansion.
+- **Ingestion pipeline** (`app/pipeline/`): `parse_file`/`parse_url` → `build_parent_child_chunks` (parent ~800 tokens, child ~200 tokens) → Claude Haiku enrichment → OpenAI `text-embedding-3-large` → ChromaDB + BM25 index + Postgres metadata.
+- **Retrieval** (`app/retrieval.py:retrieve()`): embed query → hybrid search (dense ChromaDB + BM25, RRF fusion, top-30) → cross-encoder reranking (MiniLM, top-5) → parent chunk expansion from Postgres.
+- **Storage**: ChromaDB holds vectors for both products (`products` collection) and knowledge (`company_knowledge` collection). Postgres (`DATABASE_URL`, table `knowledge_sources`) tracks source metadata, content hashes, and the parent chunk map used for context expansion. The pool and the append-only migrations are in `app/db/postgres.py`, every query in `app/db/sources.py`. A source's id is 24 hex characters and is the prefix of its ChromaDB chunk ids, so never change it.
 - **Admin routes** (`app/routes/`): file upload, URL indexing, sitemap crawl, reindex, source management — all protected by `x-api-key`.
 - **MCP tool**: `src/server/tools/company_knowledge.py` calls `app/retrieval.py:retrieve()`.
 
 ### Key cross-cutting concerns
 
 - `src/config.py` — loads ERP and auth env vars from `.env`
-- `app/config.py` — loads knowledge base env vars (OpenAI key, Anthropic key, Mongo URI, chunk sizes, etc.)
+- `app/config.py` — loads knowledge base env vars (OpenAI key, Anthropic key, `DATABASE_URL`, chunk sizes, etc.)
 - `CHROMA_HOST`/`CHROMA_PORT` — shared by both subsystems; must point to the running ChromaDB service
 - `src/PROMPT.md` — system prompt for the AI client
 
@@ -117,7 +117,7 @@ Add `knowledge:read` to any role that should access the `company_knowledge` tool
 
 ## Environment Variables
 
-Required: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AUTH0_DOMAIN`, `AUTH0_MCP_AUDIENCE`, `MK_SECRET_KEY`, `MK_COMPANY_ID`, `MK_BASE_URL`, `MK_WAREHOUSE_ID`, `PRODUCTS_API_URL`, `MONGO_URI`, `CHROMA_HOST`, `CHROMA_PORT`, `ADMIN_API_KEY`.
+Required: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `AUTH0_DOMAIN`, `AUTH0_MCP_AUDIENCE`, `MK_SECRET_KEY`, `MK_COMPANY_ID`, `MK_BASE_URL`, `MK_WAREHOUSE_ID`, `PRODUCTS_API_URL`, `DATABASE_URL`, `CHROMA_HOST`, `CHROMA_PORT`, `ADMIN_API_KEY`.
 
 Optional: `API_KEY` (static key granting `admin:all` for service-to-service), `ENRICH_MODEL`, `PARENT_CHUNK_SIZE`, `CHILD_CHUNK_SIZE`, `TOP_K_RERANK`, `GMAIL_EMAIL`, `GMAIL_APP_PASSWORD`, `REINDEX_PRODUCTS_CRON`, `REINDEX_PRODUCTS_TZ`.
 

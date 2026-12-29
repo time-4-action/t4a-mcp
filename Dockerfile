@@ -51,6 +51,8 @@ ENV PATH="/opt/venv/bin:$PATH"
 # Copy runtime-required code
 COPY src/ ./src/
 COPY app/ ./app/
+# One-off copy from MongoDB, run by hand at go-live (docs/deployment.md)
+COPY scripts/copy_from_mongo.py ./scripts/
 
 # Links the GHCR package to this repository.
 LABEL org.opencontainers.image.source=https://github.com/time-4-action/t4a-mcp

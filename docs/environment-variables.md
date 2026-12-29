@@ -17,8 +17,7 @@ Copy `.env.example` to `.env` and fill in your values. Never commit `.env` to gi
 | `MK_BASE_URL` | MetaKocka REST API base URL |
 | `MK_WAREHOUSE_ID` | Default warehouse ID for stock queries |
 | `PRODUCTS_API_URL` | Products export endpoint |
-| `MONGO_URI` | MongoDB connection string |
-| `MONGO_DB_NAME` | MongoDB database name (default: `t4a`) |
+| `DATABASE_URL` | Postgres 18 connection string; the schema is created at startup |
 | `CHROMA_HOST` | ChromaDB hostname (default: `chromadb`) |
 | `CHROMA_PORT` | ChromaDB port (default: `8000`) |
 | `ADMIN_API_KEY` | `x-api-key` for all `/admin/*` endpoints |
@@ -41,4 +40,4 @@ Copy `.env.example` to `.env` and fill in your values. Never commit `.env` to gi
 | File | Purpose |
 |---|---|
 | `src/config.py` | Loads ERP and auth env vars |
-| `app/config.py` | Loads knowledge base env vars (OpenAI, Anthropic, Mongo, chunk sizes, etc.) |
+| `app/config.py` | Loads knowledge base env vars (OpenAI, Anthropic, Postgres, chunk sizes, etc.) |

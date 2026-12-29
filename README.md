@@ -127,7 +127,10 @@ docker run -d -p 8001:8000 \
   -e PERSIST_DIRECTORY=/chroma/chroma \
   chromadb/chroma:0.6.3
 
-# 4. Run
+# 4. Start Postgres (DATABASE_URL=postgresql://postgres:dev@localhost:5432/postgres)
+docker run -d -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD=dev postgres:18-alpine
+
+# 5. Run
 uvicorn src.server.app:api --host 0.0.0.0 --port 8000 --reload
 ```
 
@@ -138,6 +141,20 @@ docker compose up -d
 ```
 
 > See [docs/getting-started.md](docs/getting-started.md) for the full setup walkthrough and [docs/deployment.md](docs/deployment.md) for production deployment.
+
+## Tests
+
+They need a throwaway Postgres 18 (its tables are emptied) and, for the copy script, a throwaway MongoDB:
+
+```bash
+docker run -d --name mcp-test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=test postgres:18-alpine
+docker run -d --name mcp-test-mongo -p 127.0.0.1:57017:27017 mongo:4.4
+pip install -r requirements-dev.txt   # on top of requirements.txt
+TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres \
+TEST_MONGO_URI=mongodb://127.0.0.1:57017/ pytest
+```
+
+ChromaDB runs in memory. OpenAI, Anthropic and the reranker are faked, and a test that tries to reach another machine fails.
 
 ## Connect an AI Client
 

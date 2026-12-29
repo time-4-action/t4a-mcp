@@ -39,12 +39,12 @@ jobs:
         with:
           python-version: "3.11"
 
-      # There is no test suite yet. Syntax errors and undefined names fail the
-      # pull request instead of the deploy that would crash-loop on them.
+      # Syntax errors and undefined names fail the pull request instead of the
+      # deploy that would crash-loop on them.
       - name: Lint (syntax errors, undefined names)
         run: |
           pip install --quiet ruff==0.6.9
-          ruff check --select E9,F63,F7,F82 --target-version py311 src app
+          ruff check --select E9,F63,F7,F82 --target-version py311 src app tests scripts/copy_from_mongo.py
 
       # Pull requests only: proves the Dockerfile and requirements.txt still
       # build, and that every tool and pipeline module imports inside the
@@ -71,7 +71,26 @@ jobs:
           import app.routes.add_urls_bulk, app.routes.upload_sitemap, app.routes.reindex
           import app.routes.sources, app.routes.search_test
           import src.config, src.server.auth, src.server.permissions, src.server.scheduler
+          import scripts.copy_from_mongo
           print('imports ok')"
+
+      # Inside the image, against real databases on loopback. The tests refuse
+      # every other network connection and fake OpenAI and Anthropic.
+      - if: github.event_name == 'pull_request'
+        name: Tests
+        run: |
+          docker run -d --name test-pg -p 127.0.0.1:55432:5432 -e POSTGRES_PASSWORD=test postgres:18-alpine
+          docker run -d --name test-mongo -p 127.0.0.1:57017:27017 mongo:8
+          for i in $(seq 1 60); do
+            docker exec test-pg pg_isready -q -h 127.0.0.1 && break
+            sleep 1
+          done
+          docker run --rm --network host \
+            -v "$PWD/tests:/app/tests:ro" -v "$PWD/pytest.ini:/app/pytest.ini:ro" \
+            -v "$PWD/requirements-dev.txt:/app/requirements-dev.txt:ro" \
+            -e TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres \
+            -e TEST_MONGO_URI=mongodb://127.0.0.1:57017/ \
+            t4a-mcp:check sh -c "pip install -q -r requirements-dev.txt && python -m pytest -q -p no:cacheprovider"
 
   deploy:
     needs: check
@@ -141,7 +160,7 @@ jobs:
 
             # Startup connects to ChromaDB and downloads + loads the reranker
             # model before it listens, so this allows three minutes. /health
-            # answers 200 even when ChromaDB or MongoDB is degraded, so a
+            # answers 200 even when ChromaDB or Postgres is degraded, so a
             # database outage never triggers a rollback.
             healthy() {
               for i in $(seq 1 90); do

@@ -5,10 +5,9 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, UploadFile, File, Form, Depends, HTTPException
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.ingester import ingest_source
 import app.config as settings
 
@@ -34,9 +33,8 @@ async def upload_file(
         content = await file.read()
         await f.write(content)
 
-    col = get_sources_col()
     source_doc = {
-        "_id": ObjectId(),
+        "_id": sources.new_id(),
         "type": "file",
         "label": label or file.filename,
         "originalName": file.filename,
@@ -46,21 +44,18 @@ async def upload_file(
         "createdAt": datetime.now(timezone.utc),
         "updatedAt": datetime.now(timezone.utc),
     }
-    await col.insert_one(source_doc)
+    await sources.insert(source_doc)
 
     try:
         updates = await ingest_source(source_doc=source_doc)
         updates["updatedAt"] = datetime.now(timezone.utc)
-        await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+        await sources.update(source_doc["_id"], updates)
     except Exception as e:
-        await col.update_one(
-            {"_id": source_doc["_id"]},
-            {"$set": {"status": "error", "errorMessage": str(e)}}
-        )
+        await sources.update(source_doc["_id"], {"status": "error", "errorMessage": str(e)})
         raise HTTPException(500, f"Ingestion failed: {e}")
 
     return {
-        "sourceId": str(source_doc["_id"]),
+        "sourceId": source_doc["_id"],
         "label": source_doc["label"],
         "status": updates.get("status"),
         "totalChunks": updates.get("totalChunks", 0),

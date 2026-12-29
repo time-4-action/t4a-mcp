@@ -12,7 +12,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 import app.config as settings
-from app.db.mongo import get_sources_col
+from app.db import sources
 
 MAX_TEXT_CHARS = 4000
 
@@ -61,7 +61,7 @@ async def search(body: SearchBody):
 
 
 def _iso_utc(value) -> str | None:
-    # Motor returns naive UTC datetimes; send an unambiguous ISO 8601 string.
+    # Sources carry naive UTC datetimes; send an unambiguous ISO 8601 string.
     if not isinstance(value, datetime):
         return None
     if value.tzinfo is None:
@@ -70,13 +70,11 @@ def _iso_utc(value) -> str | None:
 
 
 @router.get("/sources", dependencies=[Depends(require_agent_key)])
-async def sources():
-    col = get_sources_col()
-    projection = {"label": 1, "originalName": 1, "type": 1, "url": 1, "totalChunks": 1, "createdAt": 1}
-    docs = await col.find({}, projection).sort("createdAt", -1).to_list(None)
+async def list_sources():
+    docs = await sources.find_newest_first()
     items = [
         {
-            "source_id": str(d["_id"]),
+            "source_id": d["_id"],
             "title": d.get("label") or d.get("originalName") or d.get("url"),
             "type": d.get("type"),
             "url": d.get("url"),

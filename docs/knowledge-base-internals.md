@@ -10,7 +10,7 @@
 3. [Full Tech Stack](#3-full-tech-stack)
 4. [Project Structure](#4-project-structure)
 5. [Environment & Dependencies](#5-environment--dependencies)
-6. [MongoDB Schema](#6-mongodb-schema)
+6. [Postgres Schema](#6-postgres-schema)
 7. [Core Pipeline Implementation](#7-core-pipeline-implementation)
    - [Parser](#71-parser)
    - [Parent-Child Chunker](#72-parent-child-chunker)
@@ -72,12 +72,12 @@ Raw Source (file / URL / sitemap)
          ▼                                  ▼
    [5a. ChromaDB]                     [5b. BM25 index]
    dense vectors                      keyword index
-   (per source collection)            (serialized to MongoDB)
+   (per source collection)            (serialized to disk)   
          │                                  │
          └──────────────────────────────────┘
          │
          ▼
-   [MongoDB: knowledge_sources]
+   [Postgres: knowledge_sources]
    metadata · hashes · chunk IDs · BM25 state
 ```
 
@@ -146,7 +146,7 @@ We use ChromaDB as the vector store — it's already in your stack, simple to ru
 | Vector store | ChromaDB | Dense search (self-hosted Docker) |
 | Fusion | Custom RRF (k=60) | Merge dense + BM25 results |
 | Reranker | `cross-encoder/ms-marco-MiniLM-L-6-v2` | Re-score top candidates |
-| Metadata | MongoDB `t4a` db | Source tracking, hashes |
+| Metadata | Postgres 18 | Source tracking, hashes |
 | Auth | `x-api-key` header | All admin routes |
 | MCP | FastMCP | Expose tool to AI agents |
 
@@ -161,7 +161,8 @@ t4a-knowledge/
 │   ├── config.py                  # Settings from .env
 │   ├── auth.py                    # x-api-key dependency
 │   ├── db/
-│   │   └── mongo.py               # Motor async MongoDB client
+│   │   ├── postgres.py            # Connection pool + schema migrations
+│   │   └── sources.py             # Queries on knowledge_sources
 │   ├── vector/
 │   │   └── chroma.py              # ChromaDB client + helpers
 │   ├── search/
@@ -198,9 +199,8 @@ t4a-knowledge/
 
 ### `.env`
 ```dotenv
-# MongoDB (existing)
-MONGO_URI=mongodb://t4a:pass@194.28.111.245:27017/
-MONGO_DB_NAME=t4a
+# Postgres 18
+DATABASE_URL=postgresql://t4a-mcp:password@localhost:5432/t4a-mcp
 
 # ChromaDB
 CHROMA_HOST=chromadb
@@ -242,7 +242,7 @@ fastapi>=0.115.0
 uvicorn[standard]
 python-multipart
 httpx
-motor                            # async MongoDB
+psycopg[binary,pool]             # Postgres
 chromadb>=0.5.0
 openai>=1.30.0
 anthropic>=0.28.0
@@ -261,63 +261,27 @@ pickle5; python_version < "3.8"
 
 ---
 
-## 6. MongoDB Schema
+## 6. Postgres Schema
 
-### Collection: `knowledge_sources`
+One table, `knowledge_sources`, created at startup by the numbered migrations in `app/db/postgres.py` (append new
+ones, never edit one that has shipped). `app/db/sources.py` holds every query and maps the columns to the field
+names used in the code (`child_chunk_ids` is `childChunkIds`).
 
-```js
-{
-  _id: ObjectId,
+| Column | Type | Notes |
+|---|---|---|
+| `id` | text, primary key | 24 hex characters. ChromaDB chunk ids start with it: `<id>_p0`, `<id>_p0_c0`, `<id>_summary` |
+| `type` | text | `file`, `url`, `sitemap_child`, `sitemap_root` |
+| `label`, `status`, `error_message` | text | status: `pending`, `indexed`, `error`, `skipped` |
+| `original_name`, `file_path`, `mime_type` | text | files |
+| `url`, `parent_sitemap_id` | text | URLs; the sitemap a URL came from |
+| `is_sitemap_root`, `sitemap_child_count` | boolean, integer | the sitemap itself |
+| `content_hash`, `last_indexed` | text, timestamptz | SHA-256 of the text, for change detection |
+| `parent_chunk_ids`, `child_chunk_ids` | text[] | ChromaDB ids |
+| `summary_chunk_id`, `total_chunks` | text, integer | |
+| `parent_chunk_map` | jsonb | parent chunk id to text, for context expansion |
+| `created_at`, `updated_at` | timestamptz | |
 
-  // Source identity
-  type: "file" | "url" | "sitemap_child",
-  label: String,                      // human display name
-  status: "pending" | "indexed" | "error" | "skipped",
-  errorMessage: String,               // set on error
-
-  // File-specific
-  originalName: String,
-  filePath: String,
-  mimeType: String,
-
-  // URL-specific
-  url: String,
-  parentSitemapId: ObjectId,          // set if from sitemap
-
-  // Sitemap tracking
-  isSitemapRoot: Boolean,             // true for the sitemap itself
-  sitemapChildCount: Number,
-
-  // Indexing state
-  contentHash: String,               // SHA-256 of raw text — change detection
-  lastIndexed: ISODate,
-
-  // Chunk tracking
-  parentChunkIds: [String],          // ChromaDB IDs for parent chunks
-  childChunkIds: [String],           // ChromaDB IDs for child chunks
-  summaryChunkId: String,            // ChromaDB ID for doc summary chunk
-  totalChunks: Number,
-
-  // BM25
-  bm25IndexPath: String,             // path to serialized BM25 pickle
-
-  createdAt: ISODate,
-  updatedAt: ISODate
-}
-```
-
-### Collection: `knowledge_bm25_global`
-
-Stores the **global** BM25 index (across all sources) that gets rebuilt on reindex:
-
-```js
-{
-  _id: ObjectId,
-  indexPath: String,                 // path to serialized global BM25
-  totalDocuments: Number,
-  lastBuilt: ISODate
-}
-```
+The BM25 index is not in the database: it is a pickle in `BM25_DIR`, rebuilt from ChromaDB.
 
 ---
 
@@ -838,7 +802,7 @@ import asyncio
 from datetime import datetime, timezone
 
 from app.config import settings
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.parser import parse_file, parse_url
 from app.pipeline.chunker import build_parent_child_chunks, Chunk
 from app.pipeline.enricher import enrich_chunks_batch, generate_summary
@@ -849,15 +813,15 @@ from app.search.bm25 import get_global_index, rebuild_global_index
 
 async def ingest_source(
     *,
-    source_doc: dict,        # MongoDB doc (already inserted)
+    source_doc: dict,        # the source (already inserted)
     force: bool = False,
 ) -> dict:
     """
     Full pipeline: parse → chunk → enrich → embed → store.
-    Returns updated source fields to $set in MongoDB.
+    Returns the source fields to update.
     """
     await ensure_collection()
-    source_id = str(source_doc["_id"])
+    source_id = source_doc["_id"]
     label = source_doc.get("label", source_id)
 
     # 1. Parse
@@ -928,8 +892,8 @@ async def ingest_source(
         payloads=child_payloads + [summary_payload],
     )
 
-    # 9. Parent text stored in MongoDB for fast lookup during context expansion
-    # ChromaDB holds child chunks only — parent chunks fetched from Mongo by ID
+    # 9. Parent text stored in Postgres for fast lookup during context expansion
+    # ChromaDB holds child chunks only — parent chunks fetched from Postgres by ID
     parent_map = {p.id: p.text for p in parents}
 
     # 10. Rebuild global BM25 index (add this source's children)
@@ -939,7 +903,7 @@ async def ingest_source(
         child_texts=enriched_texts,
     )
 
-    # 11. Update MongoDB source doc
+    # 11. Fields to update on the source
     return {
         "status": "indexed",
         "contentHash": content_hash,
@@ -964,22 +928,13 @@ def _update_global_bm25(
 
 
 async def full_bm25_rebuild():
-    """Rebuild global BM25 from all indexed sources in MongoDB."""
-    col = get_sources_col()
-    sources = await col.find(
-        {"status": "indexed", "childChunkIds": {"$exists": True}},
-        {"childChunkIds": 1, "parentChunkMap": 1}
-    ).to_list(None)
-
+    """Rebuild global BM25 from all indexed sources."""
     all_ids = []
     all_texts = []
 
     # We need the enriched texts — stored in ChromaDB documents
     from app.vector.chroma import get_points_by_ids
-    for source in sources:
-        ids = source.get("childChunkIds", [])
-        if not ids:
-            continue
+    for ids in await sources.indexed_chunk_ids():
         points = await get_points_by_ids(ids)
         for p in points:
             all_ids.append(p["payload"]["chunk_id"])
@@ -1111,7 +1066,7 @@ from app.pipeline.embedder import embed_query
 from app.search.hybrid import hybrid_search
 from app.search.reranker import rerank
 from app.vector.chroma import get_points_by_ids, search_dense
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.config import settings
 
 
@@ -1156,8 +1111,6 @@ async def retrieve(
     # 5. Parent chunk expansion
     # For each top chunk, get the parent chunk text for richer context
     results = []
-    col = get_sources_col()
-
     for rank, (cid, rerank_score) in enumerate(reranked, start=1):
         point = id_to_point.get(cid)
         if not point:
@@ -1167,15 +1120,11 @@ async def retrieve(
         source_id = payload.get("source_id")
         parent_id = payload.get("parent_id")
 
-        # Fetch parent text from MongoDB source doc
+        # Fetch parent text from Postgres
         parent_text = payload.get("original_text", "")
         if parent_id and source_id:
-            source_doc = await col.find_one(
-                {"_id": __import__("bson").ObjectId(source_id)},
-                {"parentChunkMap": 1}
-            )
-            if source_doc and source_doc.get("parentChunkMap"):
-                parent_text = source_doc["parentChunkMap"].get(parent_id, parent_text)
+            parent_maps = await sources.parent_chunk_maps([source_id])
+            parent_text = parent_maps.get(source_id, {}).get(parent_id, parent_text)
 
         results.append({
             "rank": rank,
@@ -1237,10 +1186,9 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, UploadFile, File, Form, Depends
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.ingester import ingest_source
 
 router = APIRouter()
@@ -1262,9 +1210,8 @@ async def upload_file(
         content = await file.read()
         await f.write(content)
 
-    col = get_sources_col()
     source_doc = {
-        "_id": ObjectId(),
+        "_id": sources.new_id(),
         "type": "file",
         "label": label or file.filename,
         "originalName": file.filename,
@@ -1274,14 +1221,14 @@ async def upload_file(
         "createdAt": datetime.now(timezone.utc),
         "updatedAt": datetime.now(timezone.utc),
     }
-    await col.insert_one(source_doc)
+    await sources.insert(source_doc)
 
     updates = await ingest_source(source_doc=source_doc)
     updates["updatedAt"] = datetime.now(timezone.utc)
-    await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+    await sources.update(source_doc["_id"], updates)
 
     return {
-        "sourceId": str(source_doc["_id"]),
+        "sourceId": source_doc["_id"],
         "label": source_doc["label"],
         "status": updates.get("status"),
         "totalChunks": updates.get("totalChunks", 0),
@@ -1317,10 +1264,9 @@ curl -X POST https://mcp.time-4-action.com/admin/add-url \
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, HttpUrl
 from datetime import datetime, timezone
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.ingester import ingest_source
 
 router = APIRouter()
@@ -1332,15 +1278,13 @@ class AddUrlBody(BaseModel):
 @router.post("/admin/add-url")
 async def add_url(body: AddUrlBody, _: str = Depends(require_api_key)):
     url_str = str(body.url)
-    col = get_sources_col()
-
     # Prevent duplicates
-    existing = await col.find_one({"url": url_str})
+    existing = await sources.find_by_url(url_str)
     if existing:
         raise HTTPException(409, f"URL already registered: {existing['_id']}")
 
     source_doc = {
-        "_id": ObjectId(),
+        "_id": sources.new_id(),
         "type": "url",
         "label": body.label or url_str,
         "url": url_str,
@@ -1348,14 +1292,14 @@ async def add_url(body: AddUrlBody, _: str = Depends(require_api_key)):
         "createdAt": datetime.now(timezone.utc),
         "updatedAt": datetime.now(timezone.utc),
     }
-    await col.insert_one(source_doc)
+    await sources.insert(source_doc)
 
     updates = await ingest_source(source_doc=source_doc)
     updates["updatedAt"] = datetime.now(timezone.utc)
-    await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+    await sources.update(source_doc["_id"], updates)
 
     return {
-        "sourceId": str(source_doc["_id"]),
+        "sourceId": source_doc["_id"],
         "url": url_str,
         "status": updates.get("status"),
         "totalChunks": updates.get("totalChunks", 0),
@@ -1388,10 +1332,9 @@ import asyncio
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, HttpUrl
 from datetime import datetime, timezone
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.ingester import ingest_source
 from app.config import settings
 
@@ -1406,20 +1349,19 @@ class BulkUrlBody(BaseModel):
 
 @router.post("/admin/add-urls-bulk")
 async def add_urls_bulk(body: BulkUrlBody, _: str = Depends(require_api_key)):
-    col = get_sources_col()
     results = {"indexed": 0, "skipped": 0, "failed": 0, "sources": []}
 
     for item in body.urls:
         url_str = str(item.url)
         await asyncio.sleep(settings.CRAWL_DELAY_MS / 1000)
         try:
-            existing = await col.find_one({"url": url_str})
+            existing = await sources.find_by_url(url_str)
             if existing:
                 results["skipped"] += 1
                 continue
 
             source_doc = {
-                "_id": ObjectId(),
+                "_id": sources.new_id(),
                 "type": "url",
                 "label": item.label or url_str,
                 "url": url_str,
@@ -1427,14 +1369,14 @@ async def add_urls_bulk(body: BulkUrlBody, _: str = Depends(require_api_key)):
                 "createdAt": datetime.now(timezone.utc),
                 "updatedAt": datetime.now(timezone.utc),
             }
-            await col.insert_one(source_doc)
+            await sources.insert(source_doc)
             updates = await ingest_source(source_doc=source_doc)
             updates["updatedAt"] = datetime.now(timezone.utc)
-            await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+            await sources.update(source_doc["_id"], updates)
 
             results["indexed"] += 1
             results["sources"].append({
-                "sourceId": str(source_doc["_id"]),
+                "sourceId": source_doc["_id"],
                 "url": url_str,
                 "status": updates.get("status"),
             })
@@ -1471,10 +1413,9 @@ curl -X POST https://mcp.time-4-action.com/admin/add-url \
 import asyncio
 from fastapi import APIRouter, UploadFile, File, Form, Depends
 from datetime import datetime, timezone
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.parser import parse_sitemap_xml
 from app.pipeline.ingester import ingest_source, full_bm25_rebuild
 from app.config import settings
@@ -1492,11 +1433,9 @@ async def upload_sitemap(
     urls = await parse_sitemap_xml(content)
     urls = list(dict.fromkeys(urls))[:settings.MAX_SITEMAP_URLS]  # deduplicate
 
-    col = get_sources_col()
-
     # Register sitemap root doc
-    sitemap_root_id = ObjectId()
-    await col.insert_one({
+    sitemap_root_id = sources.new_id()
+    await sources.insert({
         "_id": sitemap_root_id,
         "type": "sitemap_root",
         "label": base_label or file.filename,
@@ -1508,7 +1447,7 @@ async def upload_sitemap(
     })
 
     result = {
-        "sitemapId": str(sitemap_root_id),
+        "sitemapId": sitemap_root_id,
         "urlsFound": len(urls),
         "indexed": 0,
         "skipped": 0,
@@ -1522,13 +1461,13 @@ async def upload_sitemap(
     for url in urls:
         await asyncio.sleep(settings.CRAWL_DELAY_MS / 1000)
         try:
-            existing = await col.find_one({"url": url})
+            existing = await sources.find_by_url(url)
             if existing:
                 result["skipped"] += 1
                 continue
 
             source_doc = {
-                "_id": ObjectId(),
+                "_id": sources.new_id(),
                 "type": "sitemap_child",
                 "label": url,
                 "url": url,
@@ -1537,14 +1476,14 @@ async def upload_sitemap(
                 "createdAt": datetime.now(timezone.utc),
                 "updatedAt": datetime.now(timezone.utc),
             }
-            await col.insert_one(source_doc)
+            await sources.insert(source_doc)
             updates = await ingest_source(source_doc=source_doc)
             updates["updatedAt"] = datetime.now(timezone.utc)
-            await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+            await sources.update(source_doc["_id"], updates)
 
             result["indexed"] += 1
             result["sources"].append({
-                "sourceId": str(source_doc["_id"]),
+                "sourceId": source_doc["_id"],
                 "url": url,
                 "status": updates.get("status"),
                 "totalChunks": updates.get("totalChunks", 0),
@@ -1579,7 +1518,7 @@ from fastapi import APIRouter, Depends
 from datetime import datetime, timezone
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.ingester import ingest_source, full_bm25_rebuild
 from app.config import settings
 
@@ -1588,14 +1527,11 @@ router = APIRouter()
 @router.post("/admin/reindex-company-data")
 async def reindex_all(_: str = Depends(require_api_key)):
     t0 = time.time()
-    col = get_sources_col()
-    sources = await col.find(
-        {"type": {"$in": ["file", "url", "sitemap_child"]}}
-    ).to_list(None)
+    docs = await sources.find_by_types(["file", "url", "sitemap_child"])
 
-    stats = {"total": len(sources), "reindexed": 0, "unchanged": 0, "failed": 0}
+    stats = {"total": len(docs), "reindexed": 0, "unchanged": 0, "failed": 0}
 
-    for source in sources:
+    for source in docs:
         await asyncio.sleep(0.1)  # avoid hammering APIs
         try:
             updates = await ingest_source(source_doc=source)
@@ -1604,14 +1540,11 @@ async def reindex_all(_: str = Depends(require_api_key)):
                 stats["unchanged"] += 1
             else:
                 updates["updatedAt"] = datetime.now(timezone.utc)
-                await col.update_one({"_id": source["_id"]}, {"$set": updates})
+                await sources.update(source["_id"], updates)
                 stats["reindexed"] += 1
         except Exception as e:
             stats["failed"] += 1
-            await col.update_one(
-                {"_id": source["_id"]},
-                {"$set": {"status": "error", "errorMessage": str(e)}}
-            )
+            await sources.update(source["_id"], {"status": "error", "errorMessage": str(e)})
 
     # Rebuild BM25 once after all updates
     total_bm25_docs = await full_bm25_rebuild()
@@ -1664,15 +1597,7 @@ async def list_sources(
     limit: int = 50,
     _: str = Depends(require_api_key),
 ):
-    col = get_sources_col()
-    query = {}
-    if type:
-        query["type"] = type
-    if status:
-        query["status"] = status
-
-    total = await col.count_documents(query)
-    docs = await col.find(query).skip((page - 1) * limit).limit(limit).to_list(None)
+    total, docs = await sources.find_page(type, status, page, limit)
 
     return {
         "total": total,
@@ -1707,8 +1632,7 @@ curl -X DELETE "https://mcp.time-4-action.com/admin/source/665f1a2b3c4d5e6f7a8b9
 ```python
 @router.delete("/admin/source/{source_id}")
 async def delete_source(source_id: str, _: str = Depends(require_api_key)):
-    col = get_sources_col()
-    doc = await col.find_one({"_id": ObjectId(source_id)})
+    doc = await sources.get(source_id)
     if not doc:
         raise HTTPException(404, "Source not found")
 
@@ -1720,8 +1644,8 @@ async def delete_source(source_id: str, _: str = Depends(require_api_key)):
     )
     await delete_points(all_ids)
 
-    # Delete from MongoDB
-    await col.delete_one({"_id": doc["_id"]})
+    # Delete the source
+    await sources.delete(doc["_id"])
 
     # Rebuild BM25 without this source
     await full_bm25_rebuild()
@@ -1743,14 +1667,13 @@ curl -X POST "https://mcp.time-4-action.com/admin/source/665f.../reindex" \
 ```python
 @router.post("/admin/source/{source_id}/reindex")
 async def reindex_single(source_id: str, _: str = Depends(require_api_key)):
-    col = get_sources_col()
-    doc = await col.find_one({"_id": ObjectId(source_id)})
+    doc = await sources.get(source_id)
     if not doc:
         raise HTTPException(404, "Source not found")
 
     updates = await ingest_source(source_doc=doc, force=True)
     updates["updatedAt"] = datetime.now(timezone.utc)
-    await col.update_one({"_id": doc["_id"]}, {"$set": updates})
+    await sources.update(doc["_id"], updates)
     await full_bm25_rebuild()
 
     return {"sourceId": source_id, **updates}

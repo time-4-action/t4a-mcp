@@ -6,9 +6,8 @@ from dotenv import load_dotenv
 ROOT_DIR = Path(__file__).parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
-# MongoDB
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017/")
-MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "t4a")
+# Postgres (knowledge base sources)
+DATABASE_URL = os.getenv("DATABASE_URL", "")
 
 # ChromaDB HTTP service
 CHROMA_HOST = os.getenv("CHROMA_HOST", "chromadb")

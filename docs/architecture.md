@@ -81,7 +81,7 @@ Source (file / URL / sitemap)
   +---> [4. Embed]     -- OpenAI text-embedding-3-large (3072 dims)
   +---> [5a. ChromaDB] -- dense vectors (cosine similarity)
   +---> [5b. BM25]     -- keyword index (rank_bm25, serialized to disk)
-  +---> [MongoDB]      -- source metadata, hashes, chunk IDs, parent chunk map
+  +---> [Postgres]     -- source metadata, hashes, chunk IDs, parent chunk map
 ```
 
 ### Retrieval Pipeline
@@ -92,7 +92,7 @@ Query
   +---> Dense search (ChromaDB, top-20)  -+
   +---> BM25 keyword search (top-20)     -+--> RRF fusion -> top-30
   +---> Cross-encoder reranker (MiniLM, top-5)
-  +---> Parent chunk expansion (from MongoDB)
+  +---> Parent chunk expansion (from Postgres)
   +---> Return passages + source attribution
 ```
 
@@ -139,7 +139,8 @@ For a deep-dive into every pipeline stage, see [Knowledge Base Internals](knowle
 |   +-- auth.py                            # x-api-key dependency
 |   +-- retrieval.py                       # Full retrieval chain
 |   +-- db/
-|   |   +-- mongo.py                       # Motor async MongoDB client
+|   |   +-- postgres.py                    # Connection pool + schema migrations
+|   |   +-- sources.py                     # Queries on knowledge_sources
 |   +-- vector/
 |   |   +-- chroma.py                      # ChromaDB HTTP client helpers
 |   +-- search/

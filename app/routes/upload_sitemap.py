@@ -2,10 +2,9 @@ import asyncio
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, UploadFile, File, Form, Depends
-from bson import ObjectId
 
 from app.auth import require_api_key
-from app.db.mongo import get_sources_col
+from app.db import sources
 from app.pipeline.parser import parse_sitemap_xml
 from app.pipeline.ingester import ingest_source, full_bm25_rebuild
 import app.config as settings
@@ -24,10 +23,8 @@ async def upload_sitemap(
     urls = await parse_sitemap_xml(content)
     urls = list(dict.fromkeys(urls))[:settings.MAX_SITEMAP_URLS]
 
-    col = get_sources_col()
-
-    sitemap_root_id = ObjectId()
-    await col.insert_one({
+    sitemap_root_id = sources.new_id()
+    await sources.insert({
         "_id": sitemap_root_id,
         "type": "sitemap_root",
         "label": base_label or file.filename,
@@ -39,7 +36,7 @@ async def upload_sitemap(
     })
 
     result = {
-        "sitemapId": str(sitemap_root_id),
+        "sitemapId": sitemap_root_id,
         "urlsFound": len(urls),
         "indexed": 0,
         "skipped": 0,
@@ -53,13 +50,13 @@ async def upload_sitemap(
     for url in urls:
         await asyncio.sleep(settings.CRAWL_DELAY_MS / 1000)
         try:
-            existing = await col.find_one({"url": url})
+            existing = await sources.find_by_url(url)
             if existing:
                 result["skipped"] += 1
                 continue
 
             source_doc = {
-                "_id": ObjectId(),
+                "_id": sources.new_id(),
                 "type": "sitemap_child",
                 "label": url,
                 "url": url,
@@ -68,14 +65,14 @@ async def upload_sitemap(
                 "createdAt": datetime.now(timezone.utc),
                 "updatedAt": datetime.now(timezone.utc),
             }
-            await col.insert_one(source_doc)
+            await sources.insert(source_doc)
             updates = await ingest_source(source_doc=source_doc)
             updates["updatedAt"] = datetime.now(timezone.utc)
-            await col.update_one({"_id": source_doc["_id"]}, {"$set": updates})
+            await sources.update(source_doc["_id"], updates)
 
             result["indexed"] += 1
             result["sources"].append({
-                "sourceId": str(source_doc["_id"]),
+                "sourceId": source_doc["_id"],
                 "url": url,
                 "status": updates.get("status"),
                 "totalChunks": updates.get("totalChunks", 0),
