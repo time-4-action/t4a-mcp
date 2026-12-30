@@ -35,8 +35,11 @@ def _issuer() -> str:
 
 
 def _fetch_keys() -> dict[str, dict]:
-    url = f"https://{_domain()}/.well-known/jwks.json"
-    with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
+    # With Python's own User-Agent, Cloudflare in front of our login service answers 403.
+    request = urllib.request.Request(
+        f"https://{_domain()}/.well-known/jwks.json", headers={"User-Agent": "t4a-mcp"}
+    )
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
         return {k["kid"]: k for k in json.loads(response.read())["keys"] if k.get("kid")}
 
 

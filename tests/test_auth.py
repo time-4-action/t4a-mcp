@@ -41,8 +41,9 @@ class Login:
         self.asked = []
         self.now = 1000.0
 
-    def urlopen(self, url, timeout=None):
-        self.asked.append((url, timeout))
+    def urlopen(self, request, timeout=None):
+        self.asked.append((request.full_url, timeout))
+        self.user_agent = request.get_header("User-agent")
         if self.down:
             raise urllib.error.URLError("refused")
         return io.BytesIO(json.dumps({"keys": [k["public"] for k in self.keys]}).encode())
@@ -85,6 +86,7 @@ def test_our_issuer_has_no_slash(login):
         "permissions": ["products:read"],
     }
     assert login.asked == [(f"https://{OURS}/.well-known/jwks.json", auth.TIMEOUT_SECONDS)]
+    assert login.user_agent == "t4a-mcp"  # Cloudflare refuses the default one
     assert refused(token(issuer=f"https://{OURS}/")) == 401
     assert refused(token(issuer=f"https://{AUTH0}/")) == 401
 
