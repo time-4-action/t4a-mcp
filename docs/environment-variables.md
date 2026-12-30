@@ -10,7 +10,7 @@ Copy `.env.example` to `.env` and fill in your values. Never commit `.env` to gi
 |---|---|
 | `OPENAI_API_KEY` | OpenAI key for `text-embedding-3-large` embeddings |
 | `ANTHROPIC_API_KEY` | Anthropic key for Claude Haiku chunk enrichment |
-| `AUTH0_DOMAIN` | Auth0 tenant domain, e.g. `dev-xxx.eu.auth0.com` |
+| `AUTH0_DOMAIN` | Domain of the login, e.g. `dev-xxx.eu.auth0.com`. With a domain that does not end in `.auth0.com` the issuer has no slash at the end |
 | `AUTH0_MCP_AUDIENCE` | Auth0 API audience identifier |
 | `MK_SECRET_KEY` | MetaKocka API secret key |
 | `MK_COMPANY_ID` | MetaKocka company ID |
