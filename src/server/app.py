@@ -1,5 +1,6 @@
 """MCP server that exposes product identification via vector similarity search."""
 
+import asyncio
 import json
 import logging
 import os
@@ -47,7 +48,8 @@ class AuthMiddleware:
             headers = dict(scope.get("headers", []))
             auth = headers.get(b"authorization", b"").decode()
             try:
-                user = verify_token(auth)
+                # In a thread: fetching the login's keys can take seconds, and other requests go on meanwhile.
+                user = await asyncio.to_thread(verify_token, auth)
                 set_user(user)
             except Exception as e:
                 status = getattr(e, "status_code", 401)

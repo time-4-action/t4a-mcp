@@ -27,13 +27,13 @@ Authorization: Bearer <JWT>
 if scope["type"] == "http" and scope["path"].startswith("/mcp"):
     headers = dict(scope.get("headers", []))
     auth = headers.get(b"authorization", b"").decode()
-    user = verify_token(auth)
+    user = await asyncio.to_thread(verify_token, auth)
     set_user(user)
 ```
 
-If `verify_token` raises, middleware returns a JSON `401` immediately — the MCP handler never runs.
+If `verify_token` raises, middleware returns a JSON `401` immediately (`503` when the public keys could not be fetched yet) — the MCP handler never runs.
 
-### 3. `verify_token` validates the JWT (`src/server/auth.py:20`)
+### 3. `verify_token` validates the JWT (`src/server/auth.py`)
 
 #### a. Header check
 The token must be present and start with `Bearer `. The raw JWT is extracted.
@@ -42,13 +42,12 @@ The token must be present and start with `Bearer `. The raw JWT is extracted.
 ```python
 url = f"https://{AUTH0_DOMAIN}/.well-known/jwks.json"
 ```
-Auth0 publishes its public RSA signing keys at this URL. The result is cached in-process with `@lru_cache(maxsize=1)` — fetched once, reused forever (until the process restarts).
+The login publishes its public RSA signing keys at this URL. They are kept in memory and fetched again when a token names a key we don't have, at most once a minute and with a timeout of 3 seconds. If that fails, the known keys stay in use.
 
 #### c. Match the signing key by `kid`
 JWTs carry a `kid` (Key ID) in their header. The code finds the matching key from the JWKS:
 ```python
-header = jwt.get_unverified_header(token)
-key = next((k for k in jwks["keys"] if k.get("kid") == header.get("kid")), None)
+key = _signing_key(jwt.get_unverified_header(token).get("kid"))
 ```
 If no key matches → `401 Unable to find matching signing key`.
 
@@ -59,14 +58,14 @@ payload = jwt.decode(
     key,
     algorithms=["RS256"],
     audience=AUTH0_MCP_AUDIENCE,
-    issuer=f"https://{AUTH0_DOMAIN}/",
+    issuer=_issuer(),
 )
 ```
 The `jose` library verifies:
 - **Signature** — using the matched RSA public key (RS256). Proves Auth0 signed it.
 - **Algorithm** — must be `RS256`. Prevents algorithm confusion attacks.
 - **Audience (`aud`)** — must match `AUTH0_MCP_AUDIENCE`. Ensures the token was issued *for this API*.
-- **Issuer (`iss`)** — must match `https://{AUTH0_DOMAIN}/`. Ensures the token came from *your* Auth0 tenant.
+- **Issuer (`iss`)** — must match `https://{AUTH0_DOMAIN}/` for a domain ending in `.auth0.com`, and `https://{AUTH0_DOMAIN}` without the slash for any other login. Ensures the token came from *your* login.
 - **Expiry (`exp`)** — checked automatically. Expired tokens are rejected.
 
 #### e. Extract user claims
@@ -127,11 +126,11 @@ If the check fails → `PermissionError("Forbidden: tool '...' requires permissi
 | Token authenticity | RSA signature verified against Auth0's public JWKS |
 | Token freshness | `exp` claim checked by `jose.jwt.decode` |
 | Right audience | `aud` claim must equal `AUTH0_MCP_AUDIENCE` |
-| Right issuer | `iss` claim must equal `https://{AUTH0_DOMAIN}/` |
+| Right issuer | `iss` claim must equal `https://{AUTH0_DOMAIN}/` (no slash at the end when the domain is not Auth0's) |
 | Algorithm pinning | Only `RS256` accepted — prevents HS256 confusion |
 | Per-tool RBAC | `permissions` claim checked on every tool call |
 | Context isolation | `ContextVar` keeps user data per async task |
-| Key caching | JWKS fetched once via `lru_cache` — no per-request network call |
+| Key caching | JWKS kept in memory, fetched again for an unknown `kid` at most once a minute |
 
 ---
 

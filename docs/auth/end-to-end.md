@@ -169,22 +169,21 @@ token = auth_header[len("Bearer "):]
 
 #### Step 2: Fetch JWKS (Auth0 public keys)
 ```python
-@lru_cache(maxsize=1)
-def get_jwks():
+def _fetch_keys():
     url = f"https://{AUTH0_DOMAIN}/.well-known/jwks.json"
-    return requests.get(url).json()
+    with urllib.request.urlopen(url, timeout=3) as response:
+        return {k["kid"]: k for k in json.loads(response.read())["keys"]}
 ```
 
 - Auth0 publishes its RSA public keys at this well-known URL.
-- `@lru_cache(maxsize=1)` ensures the JWKS is fetched **once per process start**, then reused for all subsequent requests. No per-request network call to Auth0.
+- The keys are kept in memory and fetched again only when a token names a `kid` we don't have, at most once a minute. No per-request network call to Auth0.
 - The JWKS response contains one or more keys, each with a `kid` (Key ID).
 
 #### Step 3: Match signing key by `kid`
 ```python
-header = jwt.get_unverified_header(token)
-key = next((k for k in jwks["keys"] if k.get("kid") == header.get("kid")), None)
+key = keys.get(jwt.get_unverified_header(token).get("kid"))
 if not key:
-    raise ValueError("Unable to find matching signing key")
+    raise HTTPException(status_code=401, detail="Unable to find matching signing key")
 ```
 
 - JWTs carry a `kid` in their header identifying which key was used to sign them.
@@ -198,7 +197,7 @@ payload = jwt.decode(
     key,
     algorithms=["RS256"],
     audience=AUTH0_MCP_AUDIENCE,
-    issuer=f"https://{AUTH0_DOMAIN}/",
+    issuer=f"https://{AUTH0_DOMAIN}/",  # without the slash when the domain is not Auth0's
 )
 ```
 
@@ -336,7 +335,7 @@ Signature:
 | **Per-tool RBAC** | `permissions` claim checked on every tool call — users can only call tools their role grants |
 | **Admin override** | `admin:all` permission bypasses per-tool checks |
 | **Context isolation** | `ContextVar` keeps user data per async task — no cross-request leakage |
-| **JWKS caching** | `lru_cache` — one network call per process, not per request |
+| **JWKS caching** | Kept in memory — a network call only for an unknown `kid`, at most once a minute |
 | **Graceful degradation** | If MCP is down or auth fails, chat continues without tools — user is not blocked |
 | **Session cookie encryption** | `AUTH0_SECRET` encrypts the Next.js session cookie — access tokens never exposed to the browser |
 
@@ -351,4 +350,4 @@ Signature:
 | Token is expired | `offline_access` scope missing → no refresh token | Add `offline_access` to `authorizationParameters.scope` in `lib/auth.ts` |
 | Tool returns "Forbidden" | User's Auth0 role is missing the required permission | Add permission in Auth0 dashboard → Roles → assign to user |
 | MCP unavailable, chat still works | MCP server down or unreachable | Expected behavior — graceful degradation is by design |
-| `kid` not found in JWKS | Auth0 rotated keys; old key cached | Restart MCP server process to clear `lru_cache` |
+| `kid` not found in JWKS | Keys were rotated less than a minute after the last fetch, or the token is from another login | Wait a minute; check `AUTH0_DOMAIN` |

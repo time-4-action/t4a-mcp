@@ -37,7 +37,7 @@ AI Client (Claude / Next.js / any MCP client)
 | **FastAPI app** | `src/server/app.py` | ASGI entry point, mounts MCP + auth middleware + admin routes |
 | **MCP tools** | `src/server/tools/` | Tool implementations (products, docs, partners, knowledge, etc.) |
 | **Services** | `src/server/services/` | Thin async wrappers around MetaKocka REST API calls |
-| **Auth middleware** | `src/server/auth.py` | Auth0 JWT validation (RS256, JWKS, cached) |
+| **Auth middleware** | `src/server/auth.py` | JWT validation (RS256, JWKS, cached) |
 | **RBAC** | `src/server/permissions.py` | Per-tool permission checks via `ContextVar` |
 | **Product vector store** | `src/vectorstore/` | ChromaDB + OpenAI embeddings for semantic product search |
 | **Ingestion** | `src/ingestion/` | Product and email data loading, cleaning, formatting |
