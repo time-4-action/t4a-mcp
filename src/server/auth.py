@@ -23,14 +23,19 @@ _asked_at: float | None = None
 _lock = threading.Lock()
 
 
+def _domain() -> str:
+    """As people write it: https:// in front, a slash at the end or capitals mean the same domain."""
+    return os.getenv("AUTH0_DOMAIN", "").strip().lower().removeprefix("https://").rstrip("/")
+
+
 def _issuer() -> str:
     """Auth0's issuer ends with a slash, ours doesn't."""
-    domain = os.getenv("AUTH0_DOMAIN", "")
+    domain = _domain()
     return f"https://{domain}/" if domain.endswith(".auth0.com") else f"https://{domain}"
 
 
 def _fetch_keys() -> dict[str, dict]:
-    url = f"https://{os.getenv('AUTH0_DOMAIN', '')}/.well-known/jwks.json"
+    url = f"https://{_domain()}/.well-known/jwks.json"
     with urllib.request.urlopen(url, timeout=TIMEOUT_SECONDS) as response:
         return {k["kid"]: k for k in json.loads(response.read())["keys"] if k.get("kid")}
 

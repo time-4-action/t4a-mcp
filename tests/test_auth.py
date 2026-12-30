@@ -96,6 +96,13 @@ def test_auth0s_issuer_has_a_slash(login, monkeypatch):
     assert refused(token(issuer=f"https://{AUTH0}")) == 401
 
 
+@pytest.mark.parametrize("domain", ["tenant.eu.auth0.com/", "https://tenant.eu.auth0.com/", "Tenant.EU.Auth0.com", " tenant.eu.auth0.com "])
+def test_the_domain_can_be_written_in_other_ways(login, monkeypatch, domain):
+    monkeypatch.setenv("AUTH0_DOMAIN", domain)
+    assert auth.verify_token(token(issuer=f"https://{AUTH0}/"))["sub"] == "auth0|ana"
+    assert login.asked[0][0] == f"https://{AUTH0}/.well-known/jwks.json"
+
+
 def test_wrong_tokens_are_refused(login):
     good = token()
     assert refused(token(audience="https://other.example.com")) == 401
